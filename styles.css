@@ -156,7 +156,8 @@ button.cart { border: 0; font: inherit; cursor: pointer; }
 .dp-tot { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .dp-tot span { font-size: 0.8125rem; color: var(--ink-2); font-weight: 600; }
 .dp-tot b { font: 700 1.25rem/1.2 var(--display); font-variant-numeric: tabular-nums; }
-.dp-fb { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 8px; }
+.dp-fb { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.3fr); gap: 8px; }
+.dp-fb .btn { padding-left: 12px; padding-right: 12px; }
 .dp-fb .btn { justify-content: center; }
 .dp-empty { display: grid; justify-items: center; text-align: center; gap: 6px; padding: 26px 22px 22px; }
 .dp-empty .dp-ic { width: 44px; height: 44px; border-radius: 50%; background: var(--sunk); display: grid; place-items: center; color: var(--muted); margin-bottom: 4px; }
@@ -174,7 +175,14 @@ button.cart { border: 0; font: inherit; cursor: pointer; }
 .acct-pb { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 4px; }
 .auth-form .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 /* açma-kapama anahtarı */
-.switch { position: relative; display: flex; align-items: flex-start; gap: 12px; cursor: pointer; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }
+.switch { position: relative; display: grid; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); }
+.switch.off { border-color: color-mix(in srgb, var(--amber) 55%, var(--line)); }
+.switch .sw-l { display: inline-flex; align-items: center; gap: 12px; cursor: pointer; justify-self: start; min-height: 32px; }
+.switch .sw-l b { font-size: 0.875rem; color: var(--ink); }
+.switch > .tx { padding-left: 52px; font-size: 0.78125rem; color: var(--muted); }
+.intro-h { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+.intro-h h1 { margin: 0; }
+.dp-fb .danger { color: var(--red-ink); }
 .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
 .switch .sw-t { flex: none; width: 40px; height: 24px; border-radius: 999px; background: var(--line-input); position: relative; transition: background-color .15s ease-out; margin-top: 1px; }
 .switch .sw-t::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--surface); box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform .15s ease-out; }

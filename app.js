@@ -162,7 +162,7 @@ async function enter(u) {
   S.me = prof;
   /* her hesabın adı ve soyadı olmalı (proformada "Hazırlayan"); profil sütunları kuruluysa ve eksikse önce tamamlanır */
   if ("first_name" in prof && !hasName(prof)) { S.entering = false; renderNameGate(); return; }
-  PREP_DEF = lsGet("ndl-showprep") !== "0";
+  lsSet("ndl-showprep", null);   /* eski sürüm "gösterme" tercihini kalıcı tutuyordu; artık her yeni proforma açık başlar */
   S.role = prof.role === "admin" ? "admin" : "user"; S.qView = lsGet("ndl-qview") === "list" ? "list" : "group";
   S.admin.tab = ADM_TABS.some(t => t[0] === lsGet("ndl-admtab")) ? lsGet("ndl-admtab") : "users";
   S.lib.brand = BRANDS.includes(lsGet("ndl-libbrand")) ? lsGet("ndl-libbrand") : "NDL"; BRAND_DEF = lastBrand();
@@ -432,7 +432,7 @@ function draftPop() {
     ${d.items.length ? `<ul class="dp-items">${d.items.slice(0, 4).map(li).join("")}</ul>${d.items.length > 4 ? `<p class="dp-more">+${d.items.length - 4} kalem daha</p>` : ""}` : `<p class="dp-none">Henüz kalem eklenmedi.</p>`}
     ${miss ? `<p class="dp-warn">${ICON.alert} ${miss} kalemde fiyat eksik</p>` : ""}
     <div class="dp-f"><div class="dp-tot"><span>Toplam · ${d.items.length} kalem</span><b>${money(qTotal(d), d.currency)}</b></div>
-      <div class="dp-fb"><button class="btn" data-act="draft-prev" aria-haspopup="dialog">${ICON.eye} Önizle</button><button class="btn blue" data-act="draft-cont">Devam et ${ICON.right}</button></div></div></div>`;
+      <div class="dp-fb"><button class="btn ghost danger" data-act="draft-clear">${ICON.trash} ${d.saved ? "Değişiklikleri at" : "Temizle"}</button><button class="btn" data-act="draft-prev" aria-haspopup="dialog">${ICON.eye} Önizle</button><button class="btn blue" data-act="draft-cont">Devam et ${ICON.right}</button></div></div></div>`;
 }
 /* ---------- genel arama (üst çubuk) ----------
    Yazdıkça altında hızlı sonuçlar açılır: proformalar, cari kartlar ve ürünler. Ayrıntılı ve filtreli arama Kayıtlar'dadır.
@@ -568,6 +568,20 @@ function landOnForm() {
   f.classList.remove("step-in"); void f.offsetWidth; f.classList.add("step-in");
   f.scrollIntoView({block: "start", behavior: scrollMode()}); focusHeading("#formCard h2");
 }
+/* Taslağı temizler ve boş bir proforma açar. Kayıtlı proformanın kaydedilmemiş değişikliklerini atar; kaydın kendisine dokunmaz.
+   "Geri al" ile önceki taslak aynen geri gelir. */
+function discardDraft(focusSel) {
+  const prev = {q: JSON.parse(JSON.stringify(S.q)), cfg: JSON.parse(JSON.stringify(S.cfg)), step: S.step};
+  const edit = prev.q.saved && prev.q.dirty;
+  S.q = newQuote(); S.cfg = newCfg(); S.step = 1; S.cfgTried = false; S.openRows.clear(); S.pick = {search: "", mode: ""}; S.hsErr = ""; S.cariEdit = null;
+  saveDraftNow(); updateCart(); if (S.view === "proforma") renderMain();
+  if (focusSel) { const f = document.querySelector(focusSel); if (f) f.focus(); }
+  toast(edit ? `${prev.q.no} · kaydedilmemiş değişiklikler atıldı; kayıt değişmedi` : prev.q.saved ? "Yeni proforma açıldı" : "Taslak temizlendi", () => {
+    S.q = prev.q; S.cfg = Object.assign(newCfg(), prev.cfg); S.step = prev.step; saveDraftNow(); updateCart(); if (S.view === "proforma") renderMain(); toast("Taslak geri getirildi");
+  });
+}
+/* 3. adımdaki kontrol listesini, formu yeniden çizmeden günceller (yazarken odak kaybolmasın) */
+function refreshChecks() { const ck = document.querySelector("#formCard .checks"); if (!ck || S.step !== 3) return; const tmp = document.createElement("div"); tmp.innerHTML = formReview(); const n = tmp.querySelector(".checks"); if (n && ck.innerHTML !== n.innerHTML) ck.innerHTML = n.innerHTML; }
 function closeMenu(focusBack) {
   const was = S.menu; S.menu = null; renderTop();
   if (focusBack) { const t = document.querySelector(was === "draft" ? "#top .cart" : "#top .avatar"); if (t) t.focus(); }
@@ -627,7 +641,7 @@ function introHtml() {
   const coLbl = hasCo ? (sellerOf(q).company || coName(companyById(q.companyId))) : "";
   const steps = [[1, "Firma ve Cari Kart", ready ? coLbl + " → " + q.buyer : hasCari ? "Firma seçilmedi" : hasCo ? coLbl + " · cari seçilmedi" : "Seçilmedi"], [2, "Ürün Ekle", q.items.length ? q.items.length + " kalem" : "Kalem yok"], [3, "Önizle ve Oluştur", q.saved ? (q.dirty ? "Kaydedilmemiş değişiklik" : "Kaydedildi") : "Taslak"]];
   const done = k => ({1: ready, 2: q.items.length > 0, 3: q.saved && !q.dirty})[k];
-  return `<div class="eyebrow">${esc(hasCari ? q.buyer : "Cari kart seçilmedi")}</div><h1>${q.saved ? "Proforma Düzenle" : "Proforma Oluştur"}</h1>
+  return `<div class="eyebrow">${esc(hasCari ? q.buyer : "Cari kart seçilmedi")}</div><div class="intro-h"><h1>${q.saved ? "Proforma Düzenle" : "Proforma Oluştur"}</h1>${isBlank(q) && !q.companyId ? "" : `<button class="btn sm" data-act="q-fresh" title="Bu taslağı kapatıp boş bir proforma açar; Geri al ile geri getirilebilir">${ICON.plus} Yeni proforma</button>`}</div>
    <p class="lead">Firmayı ve cari kartı seçin, lifti yapılandırıp proformaya ekleyin, önizleyip oluşturun.</p><hr>
    <dl class="meta"><div><dt>Proforma no</dt><dd class="num">${q.no ? esc(q.no) : `<span class="muted" style="font-weight:500">oluşturulunca verilir</span>`}</dd></div><div><dt>Tarih</dt><dd>${fmtDate(q.date)}</dd></div><div><dt>Durum</dt><dd>${statusTag(q)}</dd></div>${q.saved ? `<div><dt>Aşama</dt><dd>${stageTag(q)}</dd></div>` : ""}
      <div><dt>Marka · dil</dt><dd>${brandOf(q)} · ${LANG_BY[langOf(q)]}</dd></div>
@@ -647,8 +661,8 @@ function sampleBanner() {
 function savedBanner() {
   const q = S.q; if (!q.saved) return "";
   const card = cariById(q.customerId);
-  return `<div class="banner${q.dirty ? " amber" : ""}"><span class="dc">${q.dirty ? ICON.alert : ICON.check}</span><div class="tx"><b>${esc(q.no)} · kayıtlı proforma</b>${q.dirty ? "Bu kayıtta kaydedilmemiş değişiklik var. Kaydetmek için Önizle ve Oluştur adımında “Değişiklikleri Kaydet” deyin." : "Bu kaydı düzenliyorsunuz; değişiklikler aynı numarayla kaydedilir. Yeni bir proforma için aşağıdaki düğmeleri kullanın."}</div>
-    ${card ? `<button class="btn sm" data-act="new-same">${ICON.plus} ${esc(card.code)} için yeni proforma</button>` : ""}<button class="btn sm" data-act="dup" data-id="cur">${ICON.copy} Tekrarla</button><button class="btn sm" data-act="new">${ICON.plus} Boş proforma</button></div>`;
+  return `<div class="banner${q.dirty ? " amber" : ""}"><span class="dc">${q.dirty ? ICON.alert : ICON.check}</span><div class="tx"><b>${esc(q.no)} · kayıtlı proforma</b>${q.dirty ? "Bu kayıtta kaydedilmemiş değişiklik var. Kaydetmek için Önizle ve Oluştur adımında “Değişiklikleri Kaydet” deyin." : "Bu kaydı düzenliyorsunuz; değişiklikler aynı numarayla kaydedilir. Boş bir proforma için yukarıdaki “Yeni proforma” düğmesini kullanın."}</div>
+    ${card ? `<button class="btn sm" data-act="new-same">${ICON.plus} ${esc(card.code)} için yeni proforma</button>` : ""}<button class="btn sm" data-act="dup" data-id="cur">${ICON.copy} Tekrarla</button></div>`;
 }
 function templateCard() {
   return `<div class="tpl"><div><b>Örnek şablonla görmek ister misiniz?</b><span>Hayali bir firma ve üç ürünle doldurulmuş bir proforma açılır. Gerçek bir müşteri ya da teklif içermez.</span></div><button class="btn" data-act="tpl-open">${ICON.eye} Örnek şablonu aç</button></div>`;
@@ -740,8 +754,8 @@ function cfgLift() {
    <div class="plate-wrap">${p && p.img ? `<figure class="pphoto sm"><img src="${esc(p.img)}" alt="${esc(bCode(p.code, B))}"></figure>` : ""}${p ? `<div class="model-card"><b>${esc(bCode(p.code, B))}</b><span>${esc(bName(p.name, B))}</span><small>${capRange(p)}${cat.length ? " · katalog: " + cat.map(s => s.replace("x", "×")).join(", ") : ""}</small></div>` : ""}
      <figure class="plate" id="plate">${plateSvg(cfgSize(c), c.mat)}</figure></div></div>
    <div class="optbox"><div class="lbl">Opsiyonlar <em>${c.opts.length ? c.opts.length + " seçili · fiyatları birim fiyata eklenir" : "isteğe bağlı · her birinin fiyatı ayrıca girilir"}</em></div>
-    <div class="chips">${optionProducts(B).map(op => { const on = c.opts.some(o => o.oid === op.id); return `<button class="chip" data-act="opt" data-id="${op.id}" aria-pressed="${on}"${dis}>${on ? ICON.check : ICON.plus}${esc(bName(op.name, B))}</button>`; }).join("")}</div>
-    ${c.opts.length ? `<div class="optsel">${c.opts.map((o, i) => `<div class="r"><span>${productImg(o.oid) ? `<img class="othumb" src="${esc(thumbOf(productImg(o.oid)))}" alt="">` : ""}${esc(optName(o, B))}</span>${moneyIn("opp_" + o.oid, `data-co="${i}" aria-label="${esc(optName(o, B))} fiyatı"`, o.price, S.cfgTried && !hasPrice(o.price), "Fiyat")}<button class="ibtn danger" data-act="opt" data-id="${o.oid}" title="Kaldır" aria-label="${esc(optName(o, B))} opsiyonunu kaldır">${ICON.x}</button></div>`).join("")}</div>` : ""}
+    <div class="chips">${optionProducts(B).map(op => { const on = c.opts.some(o => o.oid === op.id); return `<button class="chip" data-act="opt" data-id="${esc(op.id)}" aria-pressed="${on}"${dis}>${on ? ICON.check : ICON.plus}${esc(bName(op.name, B))}</button>`; }).join("")}</div>
+    ${c.opts.length ? `<div class="optsel">${c.opts.map((o, i) => `<div class="r"><span>${productImg(o.oid) ? `<img class="othumb" src="${esc(thumbOf(productImg(o.oid)))}" alt="">` : ""}${esc(optName(o, B))}</span>${moneyIn("opp_" + esc(o.oid), `data-co="${i}" aria-label="${esc(optName(o, B))} fiyatı"`, o.price, S.cfgTried && !hasPrice(o.price), "Fiyat")}<button class="ibtn danger" data-act="opt" data-id="${esc(o.oid)}" title="Kaldır" aria-label="${esc(optName(o, B))} opsiyonunu kaldır">${ICON.x}</button></div>`).join("")}</div>` : ""}
    </div>`;
 }
 function cfgSpare() {
@@ -849,15 +863,16 @@ function formReview() {
      ${!companyChosen(q) ? "" : iban ? chk("ok", q.currency + " IBAN tanımlı") : chk("warn", `Seçili firmada ${q.currency} IBAN tanımlı değil · ${isAdmin() ? `<a href="#firma">Ekle</a>` : "yöneticiye bildirin"}`)}
      ${foreign.length ? chk("warn", `${foreign.map(k => TERM_LABEL[k]).join(", ")} ${lang === "tr" ? "İngilizce" : "Türkçe"} yazılmış · <button class="link" data-act="q-lang" data-v="${lang}" data-fix="1">Çevir</button>`) : ""}
      ${noTrSeller.length ? chk("warn", `Firmanın Türkçe ${noTrSeller.map(k => ({since: "logo altı yazısı", brandNote: "marka logosu altı yazısı", warranty: "garanti notu"})[k]).join(", ")} yok · İngilizcesi basılır${isAdmin() ? ` · <a href="#firma">Ekle</a>` : ""}`) : ""}
-     ${noTr ? chk("warn", `${noTr} kalemin Türkçe adı yok · İngilizce adıyla basılır${isAdmin() ? ` · <a href="#urunler">Ürünler</a>` : ""}`) : ""}</div>
+     ${noTr ? chk("warn", `${noTr} kalemin Türkçe adı yok · İngilizce adıyla basılır${isAdmin() ? ` · <a href="#urunler">Ürünler</a>` : ""}`) : ""}
+     ${preparerOf(q) ? (q.showPreparer !== false ? chk("ok", "Hazırlayan: " + esc(prepText(preparerOf(q)))) : chk("warn", `Hazırlayan proformada gizli · <button class="link" data-act="prep-on">Göster</button>`)) : chk("warn", `Hazırlayan adı yok · <a href="#hesap">Hesap ayarları</a>`)}</div>
    ${dlist("dlPay", termList("payment", lang))}${dlist("dlDel", DELIVERY)}${dlist("dlVal", termList("validity", lang))}${dlist("dlDt", termList("dtime", lang))}
    <div class="card-f"><button class="btn ghost" data-act="step" data-n="2">${ICON.left} Ürünler</button><div class="grow sum" style="text-align:right">${ok ? "Kayıtlı" : q.saved ? "Kaydedilmemiş değişiklik var" : "Oluşturunca sistem numarası verilir ve cari kartın kayıtlarına eklenir"}</div><div class="btns">${main}</div></div>`;
 }
 /* hazırlayan: hesap ayarlarındaki ad ve soyad; proformada gösterilip gösterilmeyeceği seçilir */
 function prepSwitch(q) {
   const p = preparerOf(q), on = q.showPreparer !== false, lbl = OUT[langOf(q)].prep;
-  return `<div class="fld s4"><label class="switch"><input type="checkbox" role="switch" data-qb="showPreparer"${on ? " checked" : ""}${p ? "" : " disabled"}><span class="sw-t" aria-hidden="true"></span>
-    <span class="tx"><b>Hazırlayanı proformada göster</b><span>${p ? `${esc(prepText(p))} · ${on ? `“${lbl}” satırında basılır` : "proformada basılmaz, yalnızca kayıtta tutulur"}` : `Önce <a href="#hesap">Hesap ayarlarından</a> adınızı ve soyadınızı girin.`}</span></span></label></div>`;
+  return `<div class="fld s4"><div class="switch${on ? "" : " off"}"><label class="sw-l"><input type="checkbox" role="switch" data-qb="showPreparer" aria-describedby="prepD"${on ? " checked" : ""}${p ? "" : " disabled"}><span class="sw-t" aria-hidden="true"></span><b>Hazırlayanı proformada göster</b></label>
+    <span class="tx" id="prepD">${p ? `${esc(prepText(p))} · ${on ? `“${lbl}” satırında basılır` : "proformada basılmaz, yalnızca kayıtta tutulur"}` : `Önce <a href="#hesap">Hesap ayarlarından</a> adınızı ve soyadınızı girin.`}</span></div></div>`;
 }
 /* HS kodları: birden çok kod; Enter, virgül ya da Ekle ile eklenir. Öneriler bu hesabın önceki proformalarından gelir. */
 function hsSuggest(q) {
@@ -1434,7 +1449,7 @@ function pageLib() {
   if (!L.edit || (L.edit.id && !mine.some(p => p.id === L.edit.id))) { const sel = (pById(L.sel) && inBrand(pById(L.sel), B) && pById(L.sel).type === L.type ? pById(L.sel) : null) || list[0]; L.edit = sel ? editBuf(sel) : null; }
   if (!adm && L.edit && !L.edit.id) L.edit = null;
   const e = L.edit, lift = L.type === "LIFT", only = p => Array.isArray(p.brands) && p.brands.length && p.brands.length < BRANDS.length;
-  const rows = list.map(p => `<tr class="row clk${e && e.id === p.id ? " on" : ""}" data-act="lib-sel" data-id="${p.id}"><td class="thumb">${p.img ? `<img src="${esc(thumbOf(p.img))}" alt="" loading="lazy">` : ""}</td><td class="code">${esc(bCode(p.code, B))}</td><td>${esc(bName(p.name, B))}${only(p) ? ` <span class="tag amber">Yalnızca ${B}</span>` : ""}${trNameOf(p) ? `<span class="sub">${esc(bName(trNameOf(p), B))}</span>` : ""}</td>${lift ? `<td class="num">${capRange(p)}</td><td class="num muted">${liftSizes(p).map(x => x.replace("x", "×")).join(", ") || "—"}</td>` : ""}</tr>`).join("");
+  const rows = list.map(p => `<tr class="row clk${e && e.id === p.id ? " on" : ""}" data-act="lib-sel" data-id="${esc(p.id)}"><td class="thumb">${p.img ? `<img src="${esc(thumbOf(p.img))}" alt="" loading="lazy">` : ""}</td><td class="code">${esc(bCode(p.code, B))}</td><td>${esc(bName(p.name, B))}${only(p) ? ` <span class="tag amber">Yalnızca ${B}</span>` : ""}${trNameOf(p) ? `<span class="sub">${esc(bName(trNameOf(p), B))}</span>` : ""}</td>${lift ? `<td class="num">${capRange(p)}</td><td class="num muted">${liftSizes(p).map(x => x.replace("x", "×")).join(", ") || "—"}</td>` : ""}</tr>`).join("");
   return `<div class="page"><div class="head-row"><div><div class="eyebrow soft">Ortak kütüphane · ${BRANDS.map(b => `${b} ${all.filter(p => inBrand(p, b)).length}`).join(" · ")} ürün</div><h1>Ürünler</h1><p class="lead">Proformada seçilen modeller, kapasiteler, platform ölçüleri, opsiyonlar ve yedek parçalar. NDL ve DLP aynı ürünleri aynı kod numarası ve ölçülerle kullanır; kodlar seçili markayla görünür (NDL 5010 ↔ DLP 5010). Kütüphane tüm kullanıcılar için ortaktır ve ${adm ? "yalnızca siz (yönetici) değiştirebilirsiniz" : "yalnızca yönetici değiştirebilir"}. Fiyatlar burada tutulmaz, her proformada girilir.</p></div>
      ${adm ? `<button class="btn blue" data-act="lib-add">${ICON.plus} Yeni Ürün</button>` : `<span class="tag grey">${ICON.lock} Salt okunur</span>`}</div>
    <div class="lib"><section class="card"><div class="lib-brand"><div class="seg brand-seg" role="group" aria-label="Marka">${BRANDS.map(b => `<button data-act="lib-brand" data-v="${b}" aria-pressed="${B === b}"><img src="${BRAND_IMG[b]}" alt="">${b} <span class="muted">${all.filter(p => inBrand(p, b)).length}</span></button>`).join("")}</div></div>
@@ -1479,7 +1494,7 @@ function libEditor(e) {
     ${e.type === "LIFT" ? f("le_caps", "caps", "Kapasiteler <em>kg, virgülle</em>", ' placeholder="2000, 2500" inputmode="numeric"') + f("le_sizes", "sizes", "Platform ölçüleri <em>mm, virgülle</em>", ' placeholder="2400x1800, 2500x1800"') : ""}
    </div>
    ${e.type === "LIFT" ? `<p class="hint" style="margin:12px 0 0">Ölçüler yapılandırıcıda “Katalog ölçüleri” olarak öne çıkar; standart ölçüler ve özel boyut her zaman seçilebilir.</p>` : ""}
-   <div class="card-f">${e.id ? `<button class="btn ghost danger" data-act="lib-del" data-id="${e.id}">${ICON.trash} Sil</button>` : `<button class="btn ghost" data-act="lib-cancel">Vazgeç</button>`}<div class="grow muted small">Değişiklik tüm kullanıcıların kütüphanesine yansır.</div><div class="btns"><button class="btn blue" data-act="lib-save">${ICON.check} Kaydet</button></div></div>`;
+   <div class="card-f">${e.id ? `<button class="btn ghost danger" data-act="lib-del" data-id="${esc(e.id)}">${ICON.trash} Sil</button>` : `<button class="btn ghost" data-act="lib-cancel">Vazgeç</button>`}<div class="grow muted small">Değişiklik tüm kullanıcıların kütüphanesine yansır.</div><div class="btns"><button class="btn blue" data-act="lib-save">${ICON.check} Kaydet</button></div></div>`;
 }
 
 /* ---------- FİRMALAR sayfası (ortak; yalnızca yönetici değiştirir) ---------- */
@@ -1690,7 +1705,7 @@ document.addEventListener("input", e => {
     if (d.q === "currency") { if (!CUR[S.q.currency]) S.q.currency = "USD"; renderMain(); return; }
     refreshIntro(); refreshPaper();
     /* şart yazılırken dil uyarısı güncellenir (ör. Türkçe proformada "15 DAYS") */
-    if (TERM_KEYS.includes(d.q)) { const ck = document.querySelector("#formCard .checks"), tmp = document.createElement("div"); tmp.innerHTML = formReview(); const n = tmp.querySelector(".checks"); if (ck && n && ck.innerHTML !== n.innerHTML) ck.innerHTML = n.innerHTML; }
+    if (TERM_KEYS.includes(d.q)) refreshChecks();
     return;
   }
   if (d.c && t.tagName !== "SELECT") {
@@ -1719,8 +1734,8 @@ document.addEventListener("change", e => {
   if (d.qb) {
     S.q[d.qb] = t.checked; touch(); refreshPaper();
     if (d.qb === "showPreparer") {
-      PREP_DEF = t.checked; lsSet("ndl-showprep", t.checked ? "1" : "0");
       const box = t.closest(".fld"); if (box) { box.outerHTML = prepSwitch(S.q); const n = document.querySelector('[data-qb="showPreparer"]'); if (n) n.focus({preventScroll: true}); }
+      refreshChecks();
       announce(t.checked ? "Hazırlayan proformada gösterilecek" : "Hazırlayan proformada gösterilmeyecek");
     }
     return;
@@ -1835,6 +1850,9 @@ document.addEventListener("click", async e => {
     case "draft": if (S.menu === "draft") closeMenu(true); else { S.menu = "draft"; renderTop(); const p = $("draftPop"); if (p) p.focus(); } break;
     case "draft-close": closeMenu(b.tagName !== "A"); break;
     case "draft-prev": closeMenu(false); openPreview(); break;
+    case "draft-clear": closeMenu(false); discardDraft("#top .cart"); break;
+    case "q-fresh": discardDraft("#main h1"); break;
+    case "prep-on": S.q.showPreparer = true; touch(); renderMain(); refreshPaper(); { const n = document.querySelector('[data-qb="showPreparer"]'); if (n) n.focus(); } announce("Hazırlayan proformada gösterilecek"); break;
     case "draft-cont": closeMenu(false); continueDraft(); break;
     case "vw-close": closeViewer(true); break;
     case "vw-cont": closeViewer(false); continueDraft(); break;

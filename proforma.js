@@ -14,7 +14,6 @@ const XLSX_SRI = "sha384-Pqp51FUN2/qzfxZxBCtF0stpc9ONI6MYZpVqmo8m20SoaQCzf+arZvA
 const BRANDS = ["NDL", "DLP"];
 const BRAND_IMG = {NDL: "ndl.jpg", DLP: "dlp.jpg"};
 let BRAND_DEF = "NDL";                   // yeni proformanın markası (son kullanılan; app.js günceller)
-let PREP_DEF = true;                     // yeni proformada hazırlayan basılsın mı (son tercih; app.js günceller)
 const brandOf = q => (q && BRANDS.includes(q.brand)) ? q.brand : "NDL";
 const inBrand = (p, b) => !p || !Array.isArray(p.brands) || !p.brands.length || p.brands.includes(b);
 const bCode = (code, b) => String(code ?? "").replace(/^(NDL|DLP)(?=[\s\-.]|$)/i, b || "NDL");
@@ -206,7 +205,7 @@ function baseQuote() {
 }
 /* Proforma numarasını oluşturma anında veritabanı verir (şirket genelinde tek sayaç, değiştirilemez). Taslakta numara yoktur.
    Eski kayıtlar NDL markalı ve İngilizcedir; yeni proforma son kullanılan markayla açılır, dili cari kart seçilince belirlenir. */
-function newQuote() { return Object.assign(baseQuote(), {hsCodes: [], brand: BRANDS.includes(BRAND_DEF) ? BRAND_DEF : "NDL", showPreparer: PREP_DEF !== false}); }
+function newQuote() { return Object.assign(baseQuote(), {hsCodes: [], brand: BRANDS.includes(BRAND_DEF) ? BRAND_DEF : "NDL", showPreparer: true}); }
 const str = v => (v == null ? "" : String(v));
 const numStr = v => (hasPrice(v) ? String(v) : "");
 function normItem(it) {
@@ -245,8 +244,9 @@ function normQuote(q) {
    değiştirse de kesilmiş proforma değişmez). Çıktıda gösterilip gösterilmeyeceği proformada seçilir (showPreparer). */
 const meName = () => { const m = S.me || {}; return [m.first_name, m.last_name].map(v => str(v).trim()).filter(Boolean).join(" "); };
 const mePrep = () => { const n = meName(); return n ? {name: n, title: str((S.me || {}).title).trim()} : null; };
-/* kayıtlı proformada kopyası; kaydedilmemiş taslakta oturumdaki kişi */
-const preparerOf = q => (q && q.preparer && q.preparer.name) ? q.preparer : (q && !q.saved ? mePrep() : null);
+/* proformadaki kopya; yoksa (taslak ya da bu özellikten önce kesilmiş proforma) oturumdaki kişi.
+   Uygulama yalnızca kişinin kendi proformalarını açtığı için oturumdaki kişi proformanın sahibidir. */
+const preparerOf = q => (q && q.preparer && q.preparer.name) ? q.preparer : (q ? mePrep() : null);
 const prepText = p => p ? p.name + (p.title ? " · " + p.title : "") : "";
 /* çıktıya basılacak hazırlayan satırı ("" ise satır yok) */
 const prepOut = q => (q && q.showPreparer !== false) ? prepText(preparerOf(q)) : "";
