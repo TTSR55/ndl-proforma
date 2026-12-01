@@ -7,6 +7,8 @@
 -- profiles : her hesabın rolü (user / admin) ve durumu (pending = onay bekliyor, active, suspended = donduruldu).
 -- audit_log, app_sessions : denetim (girişler, kullanım süresi, işlem geçmişi); yalnızca yönetici okur (bkz. 9).
 -- profiles ayrıca ad, soyad, unvan, telefon ve fotoğrafı tutar (bkz. 10); proformada "Hazırlayan" bu addır.
+-- İki aşamalı doğrulama (bkz. 3): kuran kullanıcı girişte kodu girmeden veriye erişemez; yönetici yetkileri yalnızca
+-- kodla doğrulanmış oturumda çalışır. Proforma tutarı ve hazırlayanı sunucuda belirlenir (bkz. 6).
 -- Yeni kayıtlar "pending" başlar; yönetici onaylayana kadar hiçbir veriye erişemez. Dondurulan hesap giriş yapamaz.
 
 -- 1) Kullanıcı verileri ------------------------------------------------------------------------------
@@ -55,13 +57,22 @@ alter table public.profiles add constraint profiles_fields_len check (
 -- 3) Yardımcı fonksiyonlar (security definer: profilleri kuralların dışında okur; arama yolu boş) -------
 --    Geçici şifre bekleyen hesap (must_change) yeni şifresini belirleyene kadar veriye erişemez. Böylece
 --    şifre sıfırlanmadan önce açılmış eski bir oturumun elindeki erişim anahtarı da hemen işe yaramaz hâle gelir.
+--    İki aşamalı doğrulama: hesabında doğrulanmış bir kimlik doğrulama uygulaması olan kullanıcı, girişte kodu girip
+--    oturumu "aal2" düzeyine çıkarmadan veriye erişemez (yalnızca şifreyle açılmış oturum yetmez).
+--    Yönetici yetkileri yalnızca kodla doğrulanmış (aal2) oturumda çalışır; yönetici önce Hesap ayarları'ndan kurar.
+create or replace function public.mfa_ok() returns boolean
+language sql stable security definer set search_path = '' as $$
+  select coalesce(auth.jwt()->>'aal', '') = 'aal2'
+      or not exists (select 1 from auth.mfa_factors f where f.user_id = auth.uid() and f.status = 'verified');
+$$;
 create or replace function public.is_active() returns boolean
 language sql stable security definer set search_path = '' as $$
-  select exists (select 1 from public.profiles p where p.id = auth.uid() and p.status = 'active' and not p.must_change);
+  select exists (select 1 from public.profiles p where p.id = auth.uid() and p.status = 'active' and not p.must_change) and public.mfa_ok();
 $$;
 create or replace function public.is_admin() returns boolean
 language sql stable security definer set search_path = '' as $$
-  select exists (select 1 from public.profiles p where p.id = auth.uid() and p.status = 'active' and not p.must_change and p.role = 'admin');
+  select exists (select 1 from public.profiles p where p.id = auth.uid() and p.status = 'active' and not p.must_change and p.role = 'admin')
+     and coalesce(auth.jwt()->>'aal', '') = 'aal2';
 $$;
 
 -- 4) Yeni hesap → onay bekleyen profil; e-posta değişince profil güncellenir ---------------------------
@@ -240,6 +251,63 @@ drop trigger if exists ndl_docs_lock_keys on public.docs;
 create trigger ndl_docs_lock_keys before update on public.docs for each row execute function public.docs_lock_keys();
 revoke all on function public.docs_lock_keys() from public, anon, authenticated;
 
+-- Sunucunun belirlediği proforma alanları (uygulamanın gönderdiği değerin yerine yazılır):
+--   total    : kalemlerden hesaplanır (birim fiyat + opsiyon fiyatları) × adet; uygulamadaki hesapla aynıdır.
+--   preparer : "Hazırlayan", proformayı oluşturan hesabın profilindeki ad, soyad ve unvandır; sonradan değişmez.
+--              Eski (hazırlayanı olmayan) bir proforma ilk kaydedildiğinde sahibinin adı yazılır.
+--   Yeni proforma en az bir kalem içermelidir. Bir hesap saatte en fazla 100, günde en fazla 300 yeni proforma
+--   oluşturabilir; böylece numara sayacı boş ya da seri kayıtlarla tüketilemez. Var olan kaydın güncellemesi sınırlanmaz.
+create or replace function public.num_or_zero(v jsonb) returns numeric
+language plpgsql immutable set search_path = '' as $$
+declare s text;
+begin
+  if v is null or jsonb_typeof(v) not in ('number', 'string') then return 0; end if;
+  s := btrim(v #>> '{}');
+  if s ~ '^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$' then return s::numeric; end if;
+  return 0;
+exception when others then return 0;
+end $$;
+create or replace function public.quote_total(items jsonb) returns numeric
+language sql immutable set search_path = '' as $$
+  select coalesce(sum((public.num_or_zero(it->'price')
+           + coalesce((select sum(public.num_or_zero(o->'price'))
+                         from jsonb_array_elements(case when jsonb_typeof(it->'opts') = 'array' then it->'opts' else '[]'::jsonb end) o), 0))
+           * public.num_or_zero(it->'qty')), 0)
+    from jsonb_array_elements(case when jsonb_typeof(items) = 'array' then items else '[]'::jsonb end) it;
+$$;
+create or replace function public.quote_server_fields() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare pr jsonb; n1 bigint; n24 bigint;
+begin
+  if jsonb_typeof(new.data) is distinct from 'object' then return new; end if;   -- tablo kısıtı reddeder
+  -- yeni proforma mı? (var olan kaydın upsert'i INSERT olarak başlar; bkz. assign_quote_no)
+  if tg_op = 'INSERT' and not exists (select 1 from public.docs d where d.user_id = new.user_id and d.kind = new.kind and d.id = new.id) then
+    if coalesce(jsonb_typeof(new.data->'items'), '') <> 'array' then raise exception 'empty_quote' using errcode = '22023'; end if;
+    if jsonb_array_length(new.data->'items') = 0 then raise exception 'empty_quote' using errcode = '22023'; end if;
+    if auth.uid() is not null then
+      select count(*) filter (where a.at > now() - interval '1 hour'), count(*) into n1, n24
+        from public.audit_log a where a.user_id = new.user_id and a.action = 'quote_create' and a.at > now() - interval '1 day';
+      if n1 >= 100 or n24 >= 300 then raise exception 'quote_rate_limited'; end if;
+    end if;
+  end if;
+  new.data := jsonb_set(new.data, '{total}', to_jsonb(public.quote_total(new.data->'items')));
+  if tg_op = 'UPDATE' and jsonb_typeof(old.data->'preparer') = 'object' and coalesce(old.data->'preparer'->>'name', '') <> '' then
+    new.data := jsonb_set(new.data, '{preparer}', old.data->'preparer');
+  else
+    select jsonb_strip_nulls(jsonb_build_object(
+             'name', nullif(concat_ws(' ', nullif(btrim(p.first_name), ''), nullif(btrim(p.last_name), '')), ''),
+             'title', coalesce(btrim(p.title), '')))
+      into pr from public.profiles p where p.id = new.user_id;
+    if pr ? 'name' then new.data := jsonb_set(new.data, '{preparer}', pr); else new.data := new.data - 'preparer'; end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists ndl_quote_fields on public.docs;
+create trigger ndl_quote_fields before insert or update on public.docs for each row when (new.kind = 'quote') execute function public.quote_server_fields();
+revoke all on function public.num_or_zero(jsonb) from public, anon, authenticated;
+revoke all on function public.quote_total(jsonb) from public, anon, authenticated;
+revoke all on function public.quote_server_fields() from public, anon, authenticated;
+
 -- sayaç, bu yıl kullanılmış en büyük numaradan devam eder
 insert into public.quote_counters (year, last)
 select extract(year from (now() at time zone 'Europe/Istanbul'))::int,
@@ -254,11 +322,12 @@ drop function if exists public.admin_list_users();
 create or replace function public.admin_list_users()
 returns table (id uuid, email text, role text, status text, created_at timestamptz, last_sign_in_at timestamptz,
                email_confirmed_at timestamptz, decided_at timestamptz, doc_count bigint, must_change boolean,
-               first_name text, last_name text, title text, phone text, avatar text)
+               first_name text, last_name text, title text, phone text, avatar text, mfa boolean)
 language sql stable security definer set search_path = '' as $$
   select p.id, p.email, p.role, p.status, p.created_at, u.last_sign_in_at, u.email_confirmed_at, p.decided_at,
          (select count(*) from public.docs d where d.user_id = p.id), p.must_change,
-         p.first_name, p.last_name, p.title, p.phone, p.avatar
+         p.first_name, p.last_name, p.title, p.phone, p.avatar,
+         exists (select 1 from auth.mfa_factors f where f.user_id = p.id and f.status = 'verified')
     from public.profiles p left join auth.users u on u.id = p.id
    where public.is_admin()
    order by (p.status = 'pending') desc, p.created_at desc;
@@ -309,6 +378,21 @@ begin
   perform public.audit_add(auth.uid(), 'user_password', 'user', target::text, (select p.email from public.profiles p where p.id = target), '{}'::jsonb);
 end $$;
 
+-- iki aşamalı doğrulamayı sıfırlama (ör. kullanıcı telefonunu kaybetti): doğrulama uygulaması kaydı silinir, açık oturumları
+-- kapatılır. Kullanıcı sonraki girişte yalnızca şifresiyle girer ve Hesap ayarları'ndan yeniden kurabilir.
+create or replace function public.admin_reset_mfa(target uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+declare n int;
+begin
+  if not public.is_admin() then raise exception 'not_admin' using errcode = '42501'; end if;
+  if target = auth.uid() then raise exception 'cannot_change_self' using errcode = '42501'; end if;
+  delete from auth.mfa_factors where user_id = target;
+  get diagnostics n = row_count;
+  if n = 0 then raise exception 'no_factor' using errcode = 'P0002'; end if;
+  delete from auth.sessions where user_id = target;
+  perform public.audit_add(auth.uid(), 'user_mfa_reset', 'user', target::text, (select p.email from public.profiles p where p.id = target), jsonb_build_object('factors', n));
+end $$;
+
 -- 8) Duyurular: yönetici yazar, tüm aktif kullanıcılar görür ------------------------------------------
 create table if not exists public.announcements (
   id         bigint      generated always as identity primary key,
@@ -339,7 +423,11 @@ revoke all on function public.admin_list_users() from public, anon;
 revoke all on function public.admin_set_status(uuid, text) from public, anon;
 revoke all on function public.admin_delete_user(uuid) from public, anon;
 revoke all on function public.admin_set_password(uuid, text) from public, anon;
+revoke all on function public.admin_reset_mfa(uuid) from public, anon;
 revoke all on function public.handle_password_change() from public, anon, authenticated;
+revoke all on function public.mfa_ok() from public, anon;
+grant execute on function public.mfa_ok() to authenticated;
+grant execute on function public.admin_reset_mfa(uuid) to authenticated;
 grant execute on function public.is_active() to authenticated;
 grant execute on function public.is_admin() to authenticated;
 grant execute on function public.admin_list_users() to authenticated;
@@ -399,7 +487,7 @@ end $$;
 -- proforma ve cari kart değişiklikleri. Hesap silinirken zincirleme silinen kayıtlar ayrıca yazılmaz (hesap silme kaydı yeterli).
 create or replace function public.audit_docs() returns trigger
 language plpgsql security definer set search_path = '' as $$
-declare k text; rid text; owner uuid; d jsonb; who uuid; strip text[] := array['stage', 'stageAt', 'stageLog', 'updatedAt'];
+declare k text; rid text; owner uuid; d jsonb; who uuid; strip text[] := array['stage', 'stageAt', 'stageLog', 'updatedAt', 'total', 'preparer'];
 begin
   if pg_trigger_depth() > 1 or current_setting('ndl.cascade', true) = 'on' then return null; end if;
   if tg_op = 'DELETE' then k := old.kind; rid := old.id; owner := old.user_id; d := old.data;
@@ -483,13 +571,20 @@ language sql security definer set search_path = '' as $$
    where id = sid and user_id = auth.uid() and last_seen > now() - interval '12 hours' and public.is_active();
 $$;
 
--- uygulamadaki işlemler: PDF ve Excel indirme
+-- uygulamadaki işlemler: PDF ve Excel indirme. Yalnızca kullanıcının kendi proforması için yazılır; numara ve alıcı
+-- bilgisi uygulamanın gönderdiğinden değil, kayıttan alınır (p_label ve p_detail eski sürümlerle uyum için kabul edilir,
+-- kullanılmaz). Bir hesap dakikada en fazla 20 indirme kaydı yazar; fazlası sessizce atlanır.
 create or replace function public.audit_event(p_action text, p_target text default null, p_label text default null, p_detail jsonb default '{}'::jsonb) returns void
 language plpgsql security definer set search_path = '' as $$
+declare d jsonb;
 begin
   if not public.is_active() then return; end if;
   if p_action not in ('pdf', 'xlsx') then raise exception 'bad_action' using errcode = '22023'; end if;
-  perform public.audit_add(auth.uid(), p_action, 'quote', p_target, p_label, p_detail);
+  select x.data into d from public.docs x where x.user_id = auth.uid() and x.kind = 'quote' and x.id = p_target;
+  if not found then raise exception 'no_quote' using errcode = 'P0002'; end if;
+  if (select count(*) from public.audit_log a where a.user_id = auth.uid() and a.action in ('pdf', 'xlsx') and a.at > now() - interval '1 minute') >= 20 then return; end if;
+  perform public.audit_add(auth.uid(), p_action, 'quote', p_target, d->>'no',
+    jsonb_build_object('buyer', d->'buyer', 'brand', d->'brand', 'lang', d->'lang', 'total', d->'total', 'currency', d->'currency'));
 end $$;
 
 -- yönetici okuma fonksiyonları
@@ -523,6 +618,30 @@ language sql stable security definer set search_path = '' as $$
    limit least(greatest(coalesce(max_rows, 5000), 1), 20000);
 $$;
 
+-- Saklama süresi: denetim kayıtları ve kullanım oturumları 2 yıl tutulur; daha eskileri her gece silinir.
+-- Zamanlama Supabase'in pg_cron eklentisiyle çalışır (Database → Extensions → pg_cron). Eklenti kapalıysa kurulum yine
+-- tamamlanır ve bir uyarı yazılır; eklentiyi açıp bu dosyayı yeniden çalıştırınca zamanlama kurulur.
+create or replace function public.purge_old_logs(keep interval default interval '2 years') returns integer
+language plpgsql security definer set search_path = '' as $$
+declare n1 int; n2 int;
+begin
+  if keep < interval '180 days' then raise exception 'bad_interval' using errcode = '22023'; end if;
+  delete from public.audit_log where at < now() - keep;
+  get diagnostics n1 = row_count;
+  delete from public.app_sessions where last_seen < now() - keep;
+  get diagnostics n2 = row_count;
+  return n1 + n2;
+end $$;
+revoke all on function public.purge_old_logs(interval) from public, anon, authenticated;
+do $$ begin
+  if exists (select 1 from pg_namespace where nspname = 'cron') then
+    perform cron.schedule('ndl-purge-old-logs', '23 3 * * *', 'select public.purge_old_logs()');
+  else
+    raise notice 'pg_cron kapalı: eski denetim kayıtlarının otomatik silinmesi için Database → Extensions → pg_cron açıp bu dosyayı yeniden çalıştırın.';
+  end if;
+exception when others then raise notice 'Saklama zamanlaması kurulamadı: %', sqlerrm;
+end $$;
+
 revoke all on function public.audit_add(uuid, text, text, text, text, jsonb) from public, anon, authenticated;
 revoke all on function public.audit_docs() from public, anon, authenticated;
 revoke all on function public.audit_shared() from public, anon, authenticated;
@@ -553,6 +672,7 @@ declare f text := btrim(coalesce(p_first, '')); l text := btrim(coalesce(p_last,
         ti text := nullif(btrim(coalesce(p_title, '')), ''); ph text := nullif(btrim(coalesce(p_phone, '')), '');
 begin
   if auth.uid() is null then raise exception 'not_signed_in' using errcode = '42501'; end if;
+  if not public.mfa_ok() then raise exception 'mfa_required' using errcode = '42501'; end if;
   if char_length(f) not between 2 and 60 or char_length(l) not between 2 and 60 then raise exception 'name_required' using errcode = '22023'; end if;
   if char_length(ti) > 80 then raise exception 'bad_title' using errcode = '22023'; end if;
   if ph is not null and (char_length(ph) > 40 or ph !~ '^[0-9+(). /-]+$') then raise exception 'bad_phone' using errcode = '22023'; end if;

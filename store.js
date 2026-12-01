@@ -16,6 +16,18 @@ function authError(e) {
   if (/not_admin/.test(msg)) return "Bu işlem için yönetici yetkisi gerekiyor.";
   if (/cannot_change_self/.test(msg)) return "Bu işlemi kendi hesabınıza uygulayamazsınız.";
   if (/no_user/.test(msg)) return "Kullanıcı bulunamadı; liste güncel olmayabilir.";
+  /* iki aşamalı doğrulama */
+  if (/mfa_required/.test(msg) || has("insufficient_aal") || /aal2/i.test(msg)) return "Bu işlem için iki aşamalı doğrulama kodunu girmeniz gerekiyor. Sayfayı yenileyip kodla giriş yapın.";
+  if (has("mfa_verification_failed") || has("mfa_verification_rejected") || /invalid totp/i.test(msg)) return "Kod doğrulanamadı. Uygulamadaki güncel 6 haneli kodu girin; telefonunuzun saati otomatik ayarlı olmalı.";
+  if (has("mfa_challenge_expired") || /challenge.*expired/i.test(msg)) return "Kodun süresi doldu. Uygulamadaki yeni kodu girin.";
+  if (/no_factor/.test(msg)) return "Bu hesapta iki aşamalı doğrulama kurulu değil; liste güncel olmayabilir.";
+  if (has("too_many_enrolled_mfa_factors")) return "Çok fazla yarım kalmış kurulum var. Sayfayı yenileyip tekrar deneyin.";
+  if (has("mfa_totp_enroll_not_enabled") || has("mfa_totp_verify_not_enabled") || /mfa.*(disabled|not enabled)/i.test(msg)) return "İki aşamalı doğrulama sunucuda kapalı. Yöneticinize bildirin.";
+  if (code === "demo_mfa") return "Demo modunda iki aşamalı doğrulama kurulamaz.";
+  /* sunucunun proforma kuralları (bkz. schema.sql · 6) */
+  if (/empty_quote/.test(msg)) return "Proformada en az bir kalem olmalı.";
+  if (/quote_rate_limited/.test(msg)) return "Kısa sürede çok fazla proforma oluşturuldu. Bir süre sonra tekrar deneyin.";
+  if (/no_quote/.test(msg)) return "Proforma bulunamadı; liste güncel olmayabilir.";
   if (/name_required/.test(msg)) return "Ad ve soyad en az 2 karakter olmalı.";
   if (/bad_phone/.test(msg)) return "Telefon numarasında yalnızca rakam, boşluk ve + ( ) - . / kullanılabilir.";
   if (/bad_avatar/.test(msg)) return "Fotoğraf okunamadı; JPG, PNG ya da WebP bir görsel seçin.";
@@ -48,6 +60,23 @@ function supabaseStore() {
     async signOut() { await sb.auth.signOut(); },
     async reset(email) { const {error} = await sb.auth.resetPasswordForEmail(email, {redirectTo: here()}); if (error) throw error; },
     async setPassword(pw) { const {error} = await sb.auth.updateUser({password: pw}); if (error) throw error; },
+    /* iki aşamalı doğrulama (TOTP): oturumun düzeyi (aal1 = yalnızca şifre, aal2 = kodla doğrulanmış) ve doğrulanmış uygulamalar */
+    async mfaState() {
+      const a = await sb.auth.mfa.getAuthenticatorAssuranceLevel(); if (a.error) throw a.error;
+      const f = await sb.auth.mfa.listFactors(); if (f.error) throw f.error;
+      const all = (f.data && f.data.all) || [];
+      return {supported: true, aal: (a.data && a.data.currentLevel) || "aal1", next: (a.data && a.data.nextLevel) || "aal1",
+        factors: all.filter(x => x.status === "verified" && x.factor_type === "totp").map(x => ({id: x.id, created: x.created_at}))};
+    },
+    /* yeni kurulum: yarım kalmış (doğrulanmamış) kurulumlar önce silinir; karekod ve elle girilecek anahtar döner */
+    async mfaEnroll() {
+      const f = await sb.auth.mfa.listFactors();
+      for (const x of ((f.data && f.data.all) || []).filter(x => x.status !== "verified")) await sb.auth.mfa.unenroll({factorId: x.id});
+      const {data, error} = await sb.auth.mfa.enroll({factorType: "totp", issuer: "NDL Proforma"}); if (error) throw error;
+      return {id: data.id, qr: data.totp.qr_code, secret: data.totp.secret};
+    },
+    async mfaVerify(factorId, code) { const {error} = await sb.auth.mfa.challengeAndVerify({factorId, code}); if (error) throw error; },
+    async mfaUnenroll(factorId) { const {error} = await sb.auth.mfa.unenroll({factorId}); if (error) throw error; await sb.auth.refreshSession(); },
     async loadAll() {
       let all = [], from = 0;
       for (;;) {
@@ -123,6 +152,11 @@ function localStore() {
     },
     async signOut() { const d = load(); d.session = null; save(d); setTimeout(() => cb("SIGNED_OUT", null), 0); },
     async reset() { throw {code: "demo_reset"}; },
+    /* demo: iki aşamalı doğrulama yok (gerçek kod üretilemez); yönetici yetkileri kısıtlanmaz */
+    async mfaState() { return {supported: false, aal: "aal1", next: "aal1", factors: []}; },
+    async mfaEnroll() { throw {code: "demo_mfa"}; },
+    async mfaVerify() { throw {code: "demo_mfa"}; },
+    async mfaUnenroll() { throw {code: "demo_mfa"}; },
     async setPassword(pw) { const d = load(), s = d.session; if (!s) return; const u = d.users[s.email]; u.salt = rid(); u.hash = await hash(pw, u.salt); u.must_change = false; save(d); },
     async loadAll() { return Object.values(load().docs[this.uid] || {}); },
     async put(kind, id, data) {

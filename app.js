@@ -4,7 +4,8 @@
 const $ = id => document.getElementById(id);
 const root = $("root");
 let Store = null;
-Object.assign(S, {ann: [], annEdit: {title: "", body: "", level: "info"}, keepQ: false, qCari: "", role: "user", pendingCount: 0, admin: {users: null, loading: false, filter: "", tab: "users"}, cari: {sel: null, search: ""}, cariEdit: null, pick: {search: "", mode: ""}, audit: newAudit()});
+const mfaNone = () => ({supported: false, aal: "aal1", next: "aal1", factors: []});
+Object.assign(S, {mfa: mfaNone(), mfaSetup: null, mfaThen: "", adminLocked: false, ann: [], annEdit: {title: "", body: "", level: "info"}, keepQ: false, qCari: "", role: "user", pendingCount: 0, admin: {users: null, loading: false, filter: "", tab: "users"}, cari: {sel: null, search: ""}, cariEdit: null, pick: {search: "", mode: ""}, audit: newAudit()});
 const RECOVERY = /type=recovery/.test(location.hash + location.search);
 const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 const lsSet = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} };
@@ -144,11 +145,18 @@ async function boot() {
   if (!Store) { renderAuth(); return; }
   Store.onChange(onAuth);
   let u = null; try { u = await Store.session(); } catch (e) {}
-  if (RECOVERY && u) { S.auth = "recovery"; renderAuth(); return; }
+  if (RECOVERY && u) { startRecovery(); return; }
   if (u) await enter(u); else renderAuth();
 }
+/* şifre yenileme bağlantısıyla gelen oturum: hesapta iki aşamalı doğrulama varsa yeni şifreden önce kod istenir
+   (sunucu, kodla doğrulanmamış oturumda şifre değişikliğine izin vermez) */
+async function startRecovery() {
+  S.auth = "recovery"; S.user = null;
+  try { const m = await Store.mfaState(); if (m.next === "aal2" && m.aal !== "aal2") { S.mfa = m; S.mfaThen = "recovery"; renderMfaGate(); return; } } catch (e) {}
+  renderAuth();
+}
 function onAuth(ev, u) {
-  if (ev === "PASSWORD_RECOVERY") { S.auth = "recovery"; S.user = null; renderAuth(); return; }
+  if (ev === "PASSWORD_RECOVERY") { startRecovery(); return; }
   if (ev === "SIGNED_OUT") { if (S.user) leave(); return; }
   if (u && (!S.user || S.user.id !== u.id) && S.auth !== "recovery" && !S.entering) enter(u);
 }
@@ -158,12 +166,16 @@ async function enter(u) {
   try { prof = await Store.profile(); }
   catch (e) { S.entering = false; if (isMissingTable(e)) renderSetupNeeded(); else renderFatal("Hesap bilgileriniz okunamadı: " + authError(e), true); return; }
   if (!prof || prof.status !== "active") { S.entering = false; renderGate(prof); return; }
+  /* iki aşamalı doğrulama: uygulaması kurulu hesap, kodu girmeden veriye erişemez (sunucu da izin vermez, bkz. schema.sql · 3) */
+  try { S.mfa = await Store.mfaState(); }
+  catch (e) { S.entering = false; renderFatal("Oturum bilgileriniz okunamadı: " + authError(e), true); return; }
+  if (S.mfa.next === "aal2" && S.mfa.aal !== "aal2") { S.entering = false; S.mfaThen = ""; renderMfaGate(); return; }
   if (prof.must_change) { S.entering = false; renderForcePw(); return; }
   S.me = prof;
   /* her hesabın adı ve soyadı olmalı (proformada "Hazırlayan"); profil sütunları kuruluysa ve eksikse önce tamamlanır */
   if ("first_name" in prof && !hasName(prof)) { S.entering = false; renderNameGate(); return; }
   lsSet("ndl-showprep", null);   /* eski sürüm "gösterme" tercihini kalıcı tutuyordu; artık her yeni proforma açık başlar */
-  S.role = prof.role === "admin" ? "admin" : "user"; S.qView = lsGet("ndl-qview") === "list" ? "list" : "group";
+  setRole(); S.qView = lsGet("ndl-qview") === "list" ? "list" : "group";
   S.admin.tab = ADM_TABS.some(t => t[0] === lsGet("ndl-admtab")) ? lsGet("ndl-admtab") : "users";
   S.lib.brand = BRANDS.includes(lsGet("ndl-libbrand")) ? lsGet("ndl-libbrand") : "NDL"; BRAND_DEF = lastBrand();
   try { S.ann = await Store.listAnn(); } catch (e) { S.ann = []; }
@@ -199,6 +211,28 @@ function renderForcePw() {
     <button class="link" data-act="logout">Çıkış yap</button></div></div>`;
   const f = $("f_pw"); if (f) f.focus();
 }
+/* yönetici yetkileri yalnızca kodla doğrulanmış (aal2) oturumda açılır; demo modunda 2FA yoktur */
+const mfaAdminOk = () => !S.mfa.supported || S.mfa.aal === "aal2";
+function setRole() {
+  const adm = !!(S.me && S.me.role === "admin");
+  S.role = adm && mfaAdminOk() ? "admin" : "user"; S.adminLocked = adm && !mfaAdminOk();
+}
+/* kurulum ya da kapatma sonrası: oturum düzeyi değişir, yönetici menüsü buna göre açılır veya kapanır */
+async function mfaRefresh() {
+  try { S.mfa = await Store.mfaState(); } catch (e) {}
+  const was = S.role; setRole();
+  if (S.role !== was) { if (S.view === "yonetim" && S.role !== "admin") S.view = "pano"; renderShell(); fromHash(); if (S.role === "admin") loadUsers(true); }
+  else renderMain();
+}
+function renderMfaGate() {
+  root.innerHTML = `<div class="auth-main" style="min-height:100%"><div class="auth-card"><div>${S.user ? `<div class="eyebrow soft">${esc(S.user.email)}</div>` : ""}<h1>Doğrulama kodunu girin</h1></div>
+    <p class="lead">Hesabınızda iki aşamalı doğrulama açık. Telefonunuzdaki kimlik doğrulama uygulamasında <b>NDL Proforma</b> için görünen 6 haneli kodu girin.</p>
+    <form class="auth-form" data-form="mfagate" novalidate><div class="fld"><label for="m_code">Doğrulama kodu</label><input id="m_code" name="code" class="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></div>
+    <div class="form-err" role="alert"></div><button class="btn blue wide" type="submit">${ICON.check} Doğrula ve devam et</button></form>
+    <p class="hint" style="margin:0">Telefonunuza erişemiyorsanız yöneticinizden iki aşamalı doğrulamanızı sıfırlamasını isteyin.</p>
+    <button class="link" data-act="logout">Çıkış yap</button></div></div>`;
+  const f = $("m_code"); if (f) f.focus();
+}
 function renderNameGate() {
   const m = S.me || {};
   root.innerHTML = `<div class="auth-main" style="min-height:100%"><div class="auth-card"><div><div class="eyebrow soft">${esc(S.user ? S.user.email : "")}</div><h1>Adınızı ve soyadınızı girin</h1></div>
@@ -218,7 +252,7 @@ function renderGate(prof) {
     <div class="row-between" style="width:100%;margin-top:6px">${susp ? "<span></span>" : `<button class="btn blue" data-act="gate-check">${ICON.check} Tekrar kontrol et</button>`}<button class="btn" data-act="logout">${ICON.out} Çıkış yap</button></div></div></div></div>`;
 }
 function leave() {
-  closeViewer(false); usageStop(true); S.me = null; S.acct = null;
+  closeViewer(false); usageStop(true); S.me = null; S.acct = null; S.mfa = mfaNone(); S.mfaSetup = null; S.mfaThen = ""; S.adminLocked = false;
   /* önceki hesabın "Geri al" bildirimi bir sonraki girişte kalmasın */
   clearTimeout(toast._t); S.undo = null; const tt = $("toast"); if (tt) { tt.hidden = true; tt.innerHTML = ""; }
   Object.assign(S, {user: null, role: "user", pendingCount: 0, products: [], companies: [], settings: {}, quotes: [], customers: [], q: null, cfg: null, firm: null, menu: null, auth: "login", cariEdit: null});
@@ -1075,10 +1109,14 @@ function pageQuotes() {
 const annOffKey = () => "ndl-ann-off:" + (S.user ? S.user.id : "");
 const annOff = () => { try { return JSON.parse(lsGet(annOffKey()) || "[]"); } catch (e) { return []; } };
 const ANN_LEVEL = {info: ["blue", "Bilgi"], warning: ["amber", "Uyarı"], important: ["red", "Önemli"]};
+function lockBar() {
+  if (!S.adminLocked) return "";
+  return `<div class="ann warning lock" role="status"><span class="ann-ic">${ICON.shield}</span><div class="ann-tx"><b>Yönetici yetkileriniz iki aşamalı doğrulamayı bekliyor</b><span>Yönetim, ürün kütüphanesi ve firma düzenleme için Hesap ayarları'ndan iki aşamalı doğrulamayı açın.</span></div>${S.view === "hesap" ? "" : `<a class="btn sm" href="#hesap">Kur</a>`}</div>`;
+}
 function annBar() {
-  const off = annOff(), list = (S.ann || []).filter(a => a.active && !off.includes(a.id)).slice(0, 3);
-  if (!list.length) return "";
-  return `<div class="ann-wrap">${list.map(a => `<div class="ann ${esc(a.level)}" role="status"><span class="ann-ic">${ICON.bell}</span><div class="ann-tx"><b>${esc(a.title)}</b>${a.body ? `<span>${esc(a.body)}</span>` : ""}</div><span class="ann-d">${fmtTs(a.created_at).slice(0, 10)}</span><button class="ibtn" data-act="ann-dismiss" data-id="${esc(a.id)}" title="Kapat" aria-label="Duyuruyu kapat">${ICON.x}</button></div>`).join("")}</div>`;
+  const off = annOff(), list = (S.ann || []).filter(a => a.active && !off.includes(a.id)).slice(0, 3), lk = lockBar();
+  if (!list.length) return lk ? `<div class="ann-wrap">${lk}</div>` : "";
+  return `<div class="ann-wrap">${lk}${list.map(a => `<div class="ann ${esc(a.level)}" role="status"><span class="ann-ic">${ICON.bell}</span><div class="ann-tx"><b>${esc(a.title)}</b>${a.body ? `<span>${esc(a.body)}</span>` : ""}</div><span class="ann-d">${fmtTs(a.created_at).slice(0, 10)}</span><button class="ibtn" data-act="ann-dismiss" data-id="${esc(a.id)}" title="Kapat" aria-label="Duyuruyu kapat">${ICON.x}</button></div>`).join("")}</div>`;
 }
 async function refreshAnn() { if (!S.user || !Store) return; try { S.ann = await Store.listAnn(); if ($("main")) renderMain(); } catch (e) {} }
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.user && $("main")) refreshAnn(); });
@@ -1155,13 +1193,33 @@ function pageAccount() {
      </form>` : `<div class="empty">Profil bilgileri için veritabanı güncellemesi bekleniyor. Yönetici güncel <code>schema.sql</code> dosyasını çalıştırdığında burada adınızı, unvanınızı, telefonunuzu ve fotoğrafınızı düzenleyebilirsiniz.</div>`}
     </section>
     <div class="acct-side">
-     <section class="card"><div class="card-h"><h2 class="ttl">Hesap</h2><span class="tag ${S.role === "admin" ? "blue" : "green"}">${S.role === "admin" ? "Yönetici" : "Kullanıcı"}</span>${Store.mode === "demo" ? `<span class="tag amber">Demo · bu tarayıcıda</span>` : ""}</div>
+     <section class="card"><div class="card-h"><h2 class="ttl">Hesap</h2><span class="tag ${S.role === "admin" ? "blue" : S.adminLocked ? "amber" : "green"}">${S.role === "admin" ? "Yönetici" : S.adminLocked ? "Yönetici · 2FA bekliyor" : "Kullanıcı"}</span>${Store.mode === "demo" ? `<span class="tag amber">Demo · bu tarayıcıda</span>` : ""}</div>
        <div class="kvs">${kv("E-posta", esc(S.user.email))}${kv("Firmalar", `<a href="#firma">${isAdmin() ? "Firma ve banka bilgilerini düzenle" : "Firma ve banka bilgilerini gör"}</a>`)}</div></section>
+     ${mfaCard()}
      <section class="card"><div class="card-h"><h2 class="ttl">Şifre değiştir</h2></div>
        <form class="fgrid acct-pw" data-form="pwchange" novalidate>${pwField("p_new", "password", "Yeni şifre", "new-password", "", true).replace('class="fld"', 'class="fld s4"')}${pwField("p_new2", "password2", "Yeni şifre (tekrar)", "new-password").replace('class="fld"', 'class="fld s4"')}
         <div class="form-err s4" role="alert"></div><div class="s4" style="display:flex;justify-content:flex-end"><button class="btn" type="submit">${ICON.lock} Şifreyi değiştir</button></div></form></section>
      <section class="card"><div class="card-h"><h2 class="ttl">Oturum</h2></div><p class="muted small" style="margin:0 0 14px">Bu cihazdaki oturumunuzu kapatır. Kaydedilmemiş taslak varsa önce uyarılırsınız.</p><button class="btn danger" data-act="logout">${ICON.out} Çıkış yap</button></section>
     </div></div></div>`;
+}
+/* iki aşamalı doğrulama kartı: kurulum (karekod + kod), açık durum ve kapatma */
+function mfaCard() {
+  const M = S.mfa || mfaNone(), f = (M.factors || [])[0], adm = !!(S.me && S.me.role === "admin"), st = S.mfaSetup;
+  const head = tag => `<div class="card-h"><h2 class="ttl" id="mfaH">İki aşamalı doğrulama</h2>${tag}</div>`;
+  if (!M.supported) return `<section class="card">${head(`<span class="tag grey">Demo</span>`)}<p class="muted small" style="margin:0">Demo modunda kullanılamaz. Sunucuya bağlı sürümde girişte şifrenize ek olarak telefonunuzdaki uygulamanın ürettiği kod sorulur.</p></section>`;
+  if (st) return `<section class="card mfa" id="mfaCard">${head(`<span class="tag amber">Kurulum</span>`)}
+     <p class="muted small" style="margin:0">1. Telefonunuzda bir kimlik doğrulama uygulaması açın (Google Authenticator, Microsoft Authenticator, 1Password vb.) ve karekodu okutun.</p>
+     <div class="mfa-qr"><img src="${esc(st.qr)}" alt="İki aşamalı doğrulama karekodu" width="176" height="176"></div>
+     <p class="muted small" style="margin:0">Karekodu okutamıyorsanız bu anahtarı uygulamaya elle girin:</p><code class="mfa-key">${esc(String(st.secret || "").replace(/(.{4})/g, "$1 ").trim())}</code>
+     <form class="fgrid" data-form="mfasetup" novalidate><div class="fld s4"><label for="mf_code">2. Uygulamadaki 6 haneli kod</label><input id="mf_code" name="code" class="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></div>
+       <div class="form-err s4" role="alert"></div>
+       <div class="s4 mfa-btns"><button class="btn ghost" type="button" data-act="mfa-cancel">Vazgeç</button><button class="btn blue" type="submit">${ICON.check} Doğrula ve aç</button></div></form></section>`;
+  if (f) return `<section class="card">${head(`<span class="tag green">Açık</span>`)}
+     <p class="muted small" style="margin:0 0 14px">Girişte şifrenize ek olarak uygulamadaki kod soruluyor. Kurulum: ${esc(fmtTs(f.created))}. Telefonunuzu değiştirirseniz önce burada kapatıp yeni telefonla yeniden kurun.${adm ? " Kapatırsanız yönetici yetkileriniz de kapanır." : ""}</p>
+     <button class="btn ghost danger" data-act="mfa-off">${ICON.x} Kapat</button></section>`;
+  return `<section class="card">${head(`<span class="tag ${adm ? "red" : "grey"}">Kapalı</span>`)}
+     <p class="muted small" style="margin:0 0 14px">Girişte şifrenize ek olarak telefonunuzdaki kimlik doğrulama uygulamasının ürettiği 6 haneli kod sorulur; şifreniz başkasının eline geçse bile hesabınıza girilemez.${adm ? " <b>Yönetici yetkileri için zorunludur.</b>" : ""}</p>
+     <button class="btn blue" data-act="mfa-start">${ICON.shield} Kurulumu başlat</button></section>`;
 }
 const acctPrep = A => { const n = [A.first_name, A.last_name].map(v => String(v || "").trim()).filter(Boolean).join(" "); return n ? {name: n, title: String(A.title || "").trim()} : null; };
 async function saveAvatar(u) {
@@ -1239,10 +1297,11 @@ function usersBody() {
       : (u.status === "pending" ? `<button class="btn green sm" data-act="adm-approve" data-id="${esc(u.id)}">${ICON.check} Onayla</button>` : "")
       + (u.status === "active" ? `<button class="btn amber sm" data-act="adm-freeze" data-id="${esc(u.id)}">${ICON.lock} Dondur</button>` : "")
       + (u.status === "suspended" ? `<button class="btn blue sm" data-act="adm-unfreeze" data-id="${esc(u.id)}">${ICON.check} Aktif et</button>` : "")
+      + (u.mfa ? `<button class="btn sm" data-act="adm-mfa" data-id="${esc(u.id)}">${ICON.shield} 2FA sıfırla</button>` : "")
       + `<button class="btn sm" data-act="adm-pw" data-id="${esc(u.id)}">${ICON.key} Şifre</button>`
       + `<button class="ibtn danger" data-act="adm-delete" data-id="${esc(u.id)}" title="Hesabı sil" aria-label="Hesabı sil">${ICON.trash}</button>`;
     return `<tr class="row${u.status === "pending" ? " promo" : ""}"><td><div class="person">${avatarHtml(u, "sm")}<div><b>${esc(nameOf(u) || u.email || "—")}</b>${me ? ` <span class="tag blue">Siz</span>` : ""}<span class="sub">${nameOf(u) ? esc(u.email) + " · " : ""}${u.role === "admin" ? "Yönetici" : "Kullanıcı"}${u.title ? " · " + esc(u.title) : ""}</span></div></div></td>
-      <td><span class="tag ${cls}">${lbl}</span>${u.must_change ? ` <span class="tag grey">Geçici şifre</span>` : ""}</td><td class="num">${fmtTs(u.created_at)}</td><td class="num">${fmtTs(u.last_sign_in_at)}</td>
+      <td><span class="tag ${cls}">${lbl}</span>${u.must_change ? ` <span class="tag grey">Geçici şifre</span>` : ""}${u.mfa ? ` <span class="tag green" title="İki aşamalı doğrulama açık">2FA</span>` : u.mfa === false && u.role === "admin" ? ` <span class="tag amber" title="Yönetici yetkileri için iki aşamalı doğrulama gerekiyor">2FA yok</span>` : ""}</td><td class="num">${fmtTs(u.created_at)}</td><td class="num">${fmtTs(u.last_sign_in_at)}</td>
       <td>${u.email_confirmed_at ? `<span class="tag green">Onaylı</span>` : `<span class="tag amber">Bekliyor</span>`}</td><td class="c">${esc(u.doc_count ?? 0)}</td><td><div class="acts">${acts}</div></td></tr>`; }).join("");
   return `<div class="toolbar"><section class="card"><div class="seg" role="group" aria-label="Duruma göre filtrele" style="width:100%">${[["", "Tümü", all.length], ["pending", "Onay bekleyen", cnt("pending")], ["active", "Aktif", cnt("active")], ["suspended", "Dondurulan", cnt("suspended")]].map(([k, l, n]) => `<button data-act="adm-filter" data-f="${k}" aria-pressed="${f === k}">${l} <span class="muted">${n}</span></button>`).join("")}</div></section>
     <section class="card"><dl class="sumbox"><div><dt>Onay bekleyen</dt><dd class="${cnt("pending") ? "red" : ""}">${cnt("pending")}</dd></div><div><dt>Aktif</dt><dd class="green">${cnt("active")}</dd></div><div><dt>Dondurulan</dt><dd>${cnt("suspended")}</dd></div></dl></section></div>
@@ -1395,6 +1454,7 @@ function audText(e) {
     case "company_create": case "company_update": case "company_delete": return `${L} firma kaydını ${verb}`;
     case "user_status": return `${L} hesabını ${d.to === "suspended" ? "dondurdu" : d.from === "pending" ? "onayladı" : "yeniden aktif etti"}`;
     case "user_password": return `${L} hesabına geçici şifre verdi`;
+    case "user_mfa_reset": return `${L} hesabının iki aşamalı doğrulamasını sıfırladı`;
     case "profile_update": return d.avatar ? "Profil fotoğrafını güncelledi" : `Profil bilgilerini güncelledi · ${L}`;
     case "user_delete": return `${L} hesabını sildi${d.quotes ? ` · ${d.quotes} proformasıyla birlikte` : ""}`;
     default: return esc(e.action);
@@ -1601,6 +1661,7 @@ async function createProforma(btn) {
     const stored = (await Store.put("quote", q.id, d)) || d;
     if (!stored.no) throw new Error("Proforma numarası alınamadı");
     upsertLocal(S.quotes, Object.assign({id: q.id}, stored));
+    if (stored.preparer && stored.preparer.name) q.preparer = {name: String(stored.preparer.name), title: String(stored.preparer.title || "")}; else if (stored !== d) delete q.preparer;
     Object.assign(q, {no: stored.no, sysNo: stored.sysNo || "", createdAt: stored.createdAt, saved: true, dirty: false, status: "created", sample: false,
       stage: stored.stage, stageAt: stored.stageAt, stageLog: stored.stageLog});
     saveDraft(); toast(isNew ? `${q.no} oluşturuldu · ${q.buyer} kayıtlarına eklendi` : `${q.no} güncellendi`); renderMain(); updateCart();
@@ -1776,6 +1837,8 @@ document.addEventListener("submit", async e => {
   }
   if (["login", "signup", "reset"].includes(kind) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setErr("Geçerli bir e-posta adresi yazın.");
   if (kind === "login" && !pw) return setErr("Şifrenizi yazın.");
+  const code = String(fd.get("code") || "").replace(/\s+/g, "");
+  if (["mfagate", "mfasetup"].includes(kind) && !/^\d{6}$/.test(code)) { const i = f.querySelector('[name="code"]'); if (i) { i.setAttribute("aria-invalid", "true"); i.focus(); } return setErr("Uygulamadaki 6 haneli kodu yazın."); }
   const newPw = ["signup", "recovery", "pwchange", "forcepw", "adminpw"].includes(kind);
   if (newPw) {
     const miss = pwMissing(pw); if (miss.length) return setErr("Şifrede eksik: " + miss.join(", ") + ".");
@@ -1798,6 +1861,17 @@ document.addEventListener("submit", async e => {
     else if (kind === "profile") {
       await Store.rpc("update_my_profile", {p_first: fn, p_last: ln, p_title: title || null, p_phone: phone || null});
       Object.assign(S.me, {first_name: fn, last_name: ln, title: title || null, phone: phone || null}); S.acct = acctBuf(); renderTop(); renderMain(); toast("Profiliniz kaydedildi");
+    }
+    else if (kind === "mfagate") {
+      const fid = ((S.mfa.factors || [])[0] || {}).id; if (!fid) throw {message: "no_factor"};
+      await Store.mfaVerify(fid, code);
+      if (S.mfaThen === "recovery") { S.mfaThen = ""; S.mfa = await Store.mfaState(); renderAuth(); toast("Kod doğrulandı; şimdi yeni şifrenizi belirleyin"); }
+      else if (S.user) await enter(S.user);
+    }
+    else if (kind === "mfasetup") {
+      const st = S.mfaSetup; if (!st) return;
+      await Store.mfaVerify(st.id, code); S.mfaSetup = null; await mfaRefresh(); focusHeading("#mfaH");
+      toast(S.role === "admin" && S.me && S.me.role === "admin" ? "İki aşamalı doğrulama açıldı · yönetici yetkileriniz etkin" : "İki aşamalı doğrulama açıldı; sonraki girişlerde kod sorulacak");
     }
     else if (kind === "forcepw") { await Store.setPassword(pw); toast("Yeni şifreniz kaydedildi"); const u = S.user; if (u) await enter(u); }
     else if (kind === "adminpw") { const u = (S.admin.users || []).find(x => x.id === f.dataset.id); await Store.rpc("admin_set_password", {target: f.dataset.id, new_password: pw}); $("confirm").hidden = true; toast((u ? u.email : "Kullanıcı") + " için geçici şifre kaydedildi; ilk girişte değiştirmesi istenecek"); loadUsers(); }
@@ -1859,6 +1933,17 @@ document.addEventListener("click", async e => {
     case "vw-zoom": if (S.viewer) { S.viewer.zoom = !S.viewer.zoom; fitViewer(); } break;
     case "draft-new": closeMenu(false); guard("Yeni proforma açılırsa", () => startNew()); break;
     case "avatar-up": { const i = $("avatarIn"); if (i) i.click(); break; }
+    /* iki aşamalı doğrulama */
+    case "mfa-start": busy(b, true);
+      try { S.mfaSetup = await Store.mfaEnroll(); renderMain(); const i = $("mf_code"); const card = $("mfaCard"); if (card) card.scrollIntoView({block: "nearest"}); if (i) i.focus({preventScroll: true}); }
+      catch (x) { busy(b, false); toastErr("Kurulum başlatılamadı: " + authError(x)); }
+      break;
+    case "mfa-cancel": { const st = S.mfaSetup; S.mfaSetup = null; renderMain(); const sb = document.querySelector('[data-act="mfa-start"]'); if (sb) sb.focus();
+      if (st) Store.mfaUnenroll(st.id).catch(() => {}); break; }
+    case "mfa-off": { const f = (S.mfa.factors || [])[0]; if (!f) break; const adm = !!(S.me && S.me.role === "admin");
+      ask({title: "İki aşamalı doğrulama kapatılsın mı?", msg: `Girişte yalnızca şifreniz sorulur.${adm ? " <b>Yönetici yetkileriniz de kapanır</b>; yeniden kurana kadar Yönetim, ürün kütüphanesi ve firma düzenleme kullanılamaz." : ""}`, yes: "Kapat", danger: true,
+        fn: async () => { try { await Store.mfaUnenroll(f.id); await mfaRefresh(); focusHeading("#mfaH"); toast("İki aşamalı doğrulama kapatıldı"); } catch (x) { toastErr("Kapatılamadı: " + authError(x)); } }});
+      break; }
     case "avatar-del": saveAvatar(null); break;
     case "go": go(b.dataset.v); break;
     case "step": setStep(+b.dataset.n); break;
@@ -1976,6 +2061,10 @@ document.addEventListener("click", async e => {
     case "adm-unfreeze": { const u = (S.admin.users || []).find(x => x.id === b.dataset.id); if (u) adminAction("admin_set_status", {target: u.id, new_status: "active"}, u.email + " yeniden aktif"); break; }
     case "adm-freeze": { const u = (S.admin.users || []).find(x => x.id === b.dataset.id); if (!u) break;
       ask({title: "Hesap dondurulsun mu?", msg: `<b>${esc(u.email)}</b> giriş yapamaz ve kayıtlarına erişemez. Kayıtları silinmez; daha sonra yeniden aktif edebilirsiniz.`, yes: "Dondur", danger: true, fn: () => adminAction("admin_set_status", {target: u.id, new_status: "suspended"}, u.email + " donduruldu")}); break; }
+    case "adm-mfa": { const u = (S.admin.users || []).find(x => x.id === b.dataset.id); if (!u) break;
+      ask({title: "İki aşamalı doğrulama sıfırlansın mı?", msg: `<b>${esc(nameOf(u) || u.email)}</b> hesabının doğrulama uygulaması kaydı silinir ve açık oturumları kapatılır. Sonraki girişte yalnızca şifresi sorulur; Hesap ayarları'ndan yeniden kurabilir. Bunu yalnızca kişinin kendisi istediğinde (ör. telefonunu kaybettiğinde) yapın.`, yes: "Sıfırla", danger: true,
+        fn: () => adminAction("admin_reset_mfa", {target: u.id}, (nameOf(u) || u.email) + " · iki aşamalı doğrulama sıfırlandı")});
+      break; }
     case "adm-delete": { const u = (S.admin.users || []).find(x => x.id === b.dataset.id); if (!u) break;
       ask({title: "Hesap kalıcı olarak silinsin mi?", msg: `<b>${esc(u.email)}</b> hesabı ve bu hesaba ait <b>${esc(u.doc_count ?? 0)}</b> kayıt (proformalar, cari kartlar, ürünler, ayarlar) kalıcı olarak silinir. Bu işlem geri alınamaz.`, yes: "Kalıcı olarak sil", danger: true, fn: () => adminAction("admin_delete_user", {target: u.id}, u.email + " silindi")}); break; }
     /* ürünler */
